@@ -45,6 +45,29 @@ where
     Ok(inserted.rows_affected() == 1)
 }
 
+/// `identifier_transfers.kind` for a custodial Lightning address carried over to
+/// a Spark account by the guided migration.
+pub(crate) const BLINK_TO_SPARK_TRANSFER: &str = "blink_to_spark";
+
+/// Append one change of a Spark account's mode to the reporting log, inside the
+/// transaction that makes it. No key, identifier or account id is written.
+async fn log_spark_mode_change(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    mode: &str,
+    mode_source: &str,
+    changed_at: i64,
+) -> Result<(), LnurlRepositoryError> {
+    sqlx::query(
+        "INSERT INTO spark_mode_changes (mode, mode_source, changed_at) VALUES ($1, $2, $3)",
+    )
+    .bind(mode)
+    .bind(mode_source)
+    .bind(changed_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 impl LnurlRepository {
     pub fn new(pool: SqlitePool) -> Self {
         LnurlRepository { pool }
@@ -483,6 +506,22 @@ impl crate::repository::LnurlRepository for LnurlRepository {
 
         // The monotonic check and the write are one atomic statement; the
         // anchor stores the client timestamp verbatim.
+        // IMMEDIATE takes the write lock before the read: two deferred
+        // transactions that both read then write would deadlock.
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| LnurlRepositoryError::General(e.into()))?;
+        // The mode before the write, read under the write lock the write takes,
+        // so the activity log records a change only when the mode changes.
+        let previous_mode: Option<Option<String>> =
+            sqlx::query_scalar("SELECT mode FROM spark_accounts WHERE pubkey = $1")
+                .bind(&update.pubkey)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let previous_mode = previous_mode.flatten();
+
         let updated = sqlx::query(
             "UPDATE spark_accounts
              SET mode = $2
@@ -505,13 +544,27 @@ impl crate::repository::LnurlRepository for LnurlRepository {
         .bind(country.as_deref())
         .bind(country_updated_at)
         .bind(update.client_timestamp)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
 
         if updated.rows_affected() == 0 {
+            drop(tx);
             let record = self.get_spark_account_mode(&update.pubkey).await?;
             return classify_refused_mode_write(record.as_ref(), update);
         }
+
+        if previous_mode.as_deref() != Some(update.mode.as_str()) {
+            let source = if previous_mode.is_none() {
+                ModeSource::Signup
+            } else {
+                ModeSource::Switch
+            };
+            log_spark_mode_change(&mut tx, update.mode.as_str(), source.as_str(), now).await?;
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| LnurlRepositoryError::General(e.into()))?;
         Ok(())
     }
 
@@ -541,7 +594,12 @@ impl crate::repository::LnurlRepository for LnurlRepository {
         pubkey: &str,
     ) -> Result<(), LnurlRepositoryError> {
         let now = now();
-        sqlx::query(
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| LnurlRepositoryError::General(e.into()))?;
+        let filled = sqlx::query(
             "UPDATE spark_accounts
              SET mode = $2
              ,   mode_source = $3
@@ -553,8 +611,20 @@ impl crate::repository::LnurlRepository for LnurlRepository {
         .bind(AccountMode::Enhanced.as_str())
         .bind(ModeSource::Migration.as_str())
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        if filled.rows_affected() == 1 {
+            log_spark_mode_change(
+                &mut tx,
+                AccountMode::Enhanced.as_str(),
+                ModeSource::Migration.as_str(),
+                now,
+            )
+            .await?;
+        }
+        tx.commit()
+            .await
+            .map_err(|e| LnurlRepositoryError::General(e.into()))?;
         Ok(())
     }
 
@@ -564,6 +634,25 @@ impl crate::repository::LnurlRepository for LnurlRepository {
         claim: &StatementClaim,
     ) -> Result<bool, LnurlRepositoryError> {
         insert_statement_claim(&self.pool, claim).await
+    }
+
+    #[cfg(test)]
+    async fn list_spark_mode_changes(&self) -> Result<Vec<(String, String)>, LnurlRepositoryError> {
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT mode, mode_source FROM spark_mode_changes ORDER BY id")
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(rows)
+    }
+
+    #[cfg(test)]
+    async fn count_identifier_transfers(&self, kind: &str) -> Result<i64, LnurlRepositoryError> {
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM identifier_transfers WHERE kind = $1")
+                .bind(kind)
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(count)
     }
 
     async fn delete_expired_signed_messages(&self, now: i64) -> Result<u64, LnurlRepositoryError> {
@@ -1005,6 +1094,12 @@ impl crate::repository::LnurlRepository for LnurlRepository {
         .bind(&transfer.identifier)
         .execute(&mut *tx)
         .await?;
+
+        sqlx::query("INSERT INTO identifier_transfers (kind, transferred_at) VALUES ($1, $2)")
+            .bind(BLINK_TO_SPARK_TRANSFER)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
 
         tx.commit()
             .await
@@ -2328,6 +2423,24 @@ mod provider_neutral_tests {
     async fn mode_retry_of_the_same_request_is_idempotent() {
         let db = setup_test_db().await;
         shared_tests::mode_retry_of_the_same_request_is_idempotent(&db).await;
+    }
+
+    #[tokio::test]
+    async fn mode_changes_are_logged_once_per_change() {
+        let db = setup_test_db().await;
+        shared_tests::mode_changes_are_logged_once_per_change(&db).await;
+    }
+
+    #[tokio::test]
+    async fn migration_fill_is_logged_once() {
+        let db = setup_test_db().await;
+        shared_tests::migration_fill_is_logged_once(&db).await;
+    }
+
+    #[tokio::test]
+    async fn blink_to_spark_transfer_is_logged() {
+        let db = setup_test_db().await;
+        shared_tests::blink_to_spark_transfer_is_logged(&db).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
