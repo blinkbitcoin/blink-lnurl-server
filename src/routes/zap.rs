@@ -225,27 +225,17 @@ where
             }
         };
 
-        let relays: Vec<_> = zap_request
-            .tags
-            .iter()
-            .filter_map(|t| {
-                if let Some(TagStandard::Relays(r)) = t.as_standardized() {
-                    Some(r.clone())
-                } else {
-                    None
-                }
-            })
-            .flatten()
-            .take(super::MAX_NOSTR_RELAYS)
-            .collect();
+        let relays = crate::relay::zap_relays(&zap_request);
 
-        if !relays.is_empty() {
+        if relays.is_empty() {
+            warn!("No usable relays in zap request for {payment_hash}, not publishing");
+        } else {
             // The nostr keys are not really needed here, but we use them to create the client
             let publish_nostr_keys = match &state.nostr_keys {
                 Some(keys) => keys.clone(),
                 None => Keys::generate(),
             };
-            let nostr_client = nostr_sdk::Client::new(publish_nostr_keys);
+            let nostr_client = crate::relay::client(publish_nostr_keys);
             for r in &relays {
                 if let Err(e) = nostr_client.add_relay(r).await {
                     warn!("Failed to add relay {r}: {e}");

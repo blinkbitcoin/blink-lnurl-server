@@ -59,7 +59,7 @@ where
 
 // -- Background processor for publishing zap receipts to nostr relays ----------
 
-use nostr::{JsonUtil, TagStandard};
+use nostr::JsonUtil;
 use tracing::{debug, error, warn};
 
 /// Retry configuration for zap receipt publishing.
@@ -69,8 +69,6 @@ const RETRY_MULTIPLIER: f64 = 1.5;
 /// Maximum number of pending zap receipts to claim and process per poll cycle.
 const ZAP_RECEIPT_BATCH_LIMIT: u32 = 4;
 const MAX_RETRY_DURATION_MS: i64 = 14 * 24 * 60 * 60 * 1000; // 14 days
-/// Maximum number of nostr relays to connect to when publishing zap receipts.
-const MAX_NOSTR_RELAYS: usize = 10;
 
 #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 fn next_retry_delay(retry_count: i32) -> i64 {
@@ -291,25 +289,17 @@ where
 
     let zap_event = build_zap_receipt_event(nostr_keys, zap, bolt11, preimage)?;
 
-    let relays: Vec<_> = zap_request
-        .tags
-        .iter()
-        .filter_map(|t| {
-            if let Some(TagStandard::Relays(r)) = t.as_standardized() {
-                Some(r.clone())
-            } else {
-                None
-            }
-        })
-        .flatten()
-        .take(MAX_NOSTR_RELAYS)
-        .collect();
+    let relays = crate::relay::zap_relays(&zap_request);
 
     if relays.is_empty() {
-        return Err(anyhow::anyhow!("No relays in zap request"));
+        warn!(
+            "No usable relays in zap request for {}, not publishing",
+            zap.payment_hash
+        );
+        return Ok(());
     }
 
-    let nostr_client = nostr_sdk::Client::new(nostr_keys.clone());
+    let nostr_client = crate::relay::client(nostr_keys.clone());
     for r in &relays {
         if let Err(e) = nostr_client.add_relay(r).await {
             warn!("Failed to add relay {r}: {e}");

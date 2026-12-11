@@ -21,8 +21,6 @@ pub use webhook::{BlinkInvoiceWebhookPayload, BlinkInvoiceWebhookStatus};
 const ACCEPTABLE_TIME_DIFF_SECS: u64 = lnurl_models::signed_message::VALIDITY_SECS;
 const DEFAULT_METADATA_OFFSET: u32 = 0;
 const DEFAULT_METADATA_LIMIT: u32 = 100;
-/// Maximum number of nostr relays to connect to when publishing zap receipts.
-const MAX_NOSTR_RELAYS: usize = 10;
 /// Maximum size (bytes) of a nostr event JSON (zap request or zap receipt).
 const MAX_NOSTR_EVENT_SIZE: usize = 32_768;
 /// Maximum length of a sender comment (LUD-12).
