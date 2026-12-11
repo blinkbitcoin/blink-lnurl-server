@@ -3,7 +3,7 @@ use axum::{
     body::Bytes,
     http::{HeaderMap, StatusCode},
 };
-use bitcoin::hashes::{Hash, HashEngine, Hmac, HmacEngine, sha256};
+use bitcoin::hashes::{Hash, HashEngine, Hmac, HmacEngine, cmp::fixed_time_eq, sha256};
 use lightning_invoice::Bolt11Invoice;
 use serde::Deserialize;
 use serde_json::Value;
@@ -123,7 +123,8 @@ where
     engine.input(body);
     let expected_hmac: Hmac<sha256::Hash> = Hmac::from_engine(engine);
 
-    if expected_hmac.to_byte_array() != signature_bytes.as_slice() {
+    let expected = expected_hmac.to_byte_array();
+    if signature_bytes.len() != expected.len() || !fixed_time_eq(&expected, &signature_bytes) {
         trace!("invalid webhook signature");
         return Err((
             StatusCode::UNAUTHORIZED,
