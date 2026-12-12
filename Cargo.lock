@@ -2355,9 +2355,9 @@ dependencies = [
 
 [[package]]
 name = "lightning-invoice"
-version = "0.34.0"
+version = "0.34.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b85e5e14bcdb30d746e9785b04f27938292e8944f78f26517e01e91691f6b3f2"
+checksum = "5e874476e461bcca94ae30335bc5263f126f9219fdbd7bde6e02b530dbaa6567"
 dependencies = [
  "bech32",
  "bitcoin",
@@ -2421,7 +2421,7 @@ dependencies = [
  "figment",
  "hex",
  "jsonwebtoken",
- "lightning-invoice 0.34.0",
+ "lightning-invoice 0.34.2",
  "lnurl-models",
  "nostr",
  "nostr-sdk",
