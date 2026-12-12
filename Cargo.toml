@@ -58,4 +58,5 @@ clippy.struct_field_names = "allow"
 clippy.arithmetic_side_effects = "warn"
 
 [dev-dependencies]
+tokio = { version = "1.45.1", features = ["test-util"] }
 tower = { version = "0.5.2", features = ["util"] }

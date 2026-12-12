@@ -1,5 +1,6 @@
 //! Outbound nostr relay policy: only public `wss://` relays are dialled.
 
+use std::collections::VecDeque;
 use std::fmt::{Debug, Display};
 use std::future::Future;
 use std::io;
@@ -8,8 +9,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use async_wsocket::futures_util::future::{Either, select};
-use async_wsocket::futures_util::stream::SplitSink;
+use async_wsocket::futures_util::stream::{FuturesUnordered, SplitSink};
 use async_wsocket::futures_util::{Sink, SinkExt, StreamExt, TryStreamExt};
 use async_wsocket::{ConnectionMode, Message, WebSocket};
 use nostr::types::url::Host;
@@ -23,7 +23,7 @@ use tracing::warn;
 
 /// Maximum number of nostr relays to connect to when publishing zap receipts.
 const MAX_NOSTR_RELAYS: usize = 10;
-/// Head start given to IPv6 before IPv4 is tried in parallel (RFC 8305).
+/// Delay before the next address is tried alongside pending attempts (RFC 8305).
 const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
 
 fn is_public_ipv4(ip: Ipv4Addr) -> bool {
@@ -122,52 +122,47 @@ pub fn accepted<T: Debug, E: Display>(result: Result<Output<T>, E>) -> anyhow::R
     Ok(output.success.len())
 }
 
-async fn connect_sequential<T, F, Fut>(addrs: &[SocketAddr], connect: &F) -> io::Result<T>
-where
-    F: Fn(SocketAddr) -> Fut,
-    Fut: Future<Output = io::Result<T>>,
-{
-    let mut last_err = io::Error::new(io::ErrorKind::AddrNotAvailable, "no address to connect to");
-    for addr in addrs {
-        match connect(*addr).await {
-            Ok(stream) => return Ok(stream),
-            Err(e) => last_err = e,
+/// Addresses in dial order: IPv6 first, then alternating families.
+fn dial_order(addrs: &[SocketAddr]) -> VecDeque<SocketAddr> {
+    let (v6, v4): (Vec<SocketAddr>, Vec<SocketAddr>) = addrs.iter().partition(|a| a.is_ipv6());
+    let (mut v6, mut v4) = (v6.into_iter(), v4.into_iter());
+    let mut ordered = VecDeque::with_capacity(addrs.len());
+    loop {
+        let (a, b) = (v6.next(), v4.next());
+        if a.is_none() && b.is_none() {
+            return ordered;
         }
+        ordered.extend(a.into_iter().chain(b));
     }
-    Err(last_err)
 }
 
-/// Connect to one of the given addresses, racing the first IPv6 and IPv4 (RFC 8305).
+/// Connect to one of the given addresses with staggered parallel attempts (RFC 8305).
 async fn connect_any<T, F, Fut>(addrs: &[SocketAddr], connect: F) -> io::Result<T>
 where
     F: Fn(SocketAddr) -> Fut,
     Fut: Future<Output = io::Result<T>>,
 {
-    let (v6, v4): (Vec<SocketAddr>, Vec<SocketAddr>) = addrs.iter().partition(|a| a.is_ipv6());
-    let (Some((v6_first, v6_rest)), Some((v4_first, v4_rest))) =
-        (v6.split_first(), v4.split_first())
-    else {
-        return connect_sequential(addrs, &connect).await;
-    };
-
-    let v6_attempt = Box::pin(connect(*v6_first));
-    let v4_attempt = Box::pin(async {
-        tokio::time::sleep(HAPPY_EYEBALLS_DELAY).await;
-        connect(*v4_first).await
-    });
-    let other = match select(v6_attempt, v4_attempt).await {
-        Either::Left((Ok(stream), _)) | Either::Right((Ok(stream), _)) => return Ok(stream),
-        Either::Left((Err(_), v4_attempt)) => v4_attempt.await,
-        Either::Right((Err(_), v6_attempt)) => v6_attempt.await,
-    };
-    if let Ok(stream) = other {
-        return Ok(stream);
-    }
-
-    let rest: Vec<SocketAddr> = v6_rest.iter().chain(v4_rest).copied().collect();
-    match connect_sequential(&rest, &connect).await {
-        Err(_) if rest.is_empty() => other,
-        result => result,
+    let mut queue = dial_order(addrs);
+    let mut attempts = FuturesUnordered::new();
+    let mut last_err = io::Error::new(io::ErrorKind::AddrNotAvailable, "no address to connect to");
+    loop {
+        if attempts.is_empty() {
+            match queue.pop_front() {
+                Some(addr) => attempts.push(connect(addr)),
+                None => return Err(last_err),
+            }
+        }
+        // A failure or the delay elapsing starts the next address; pending attempts stay alive.
+        tokio::select! {
+            Some(result) = attempts.next() => match result {
+                Ok(stream) => return Ok(stream),
+                Err(e) => last_err = e,
+            },
+            () = tokio::time::sleep(HAPPY_EYEBALLS_DELAY), if !queue.is_empty() => {}
+        }
+        if let Some(addr) = queue.pop_front() {
+            attempts.push(connect(addr));
+        }
     }
 }
 
@@ -407,6 +402,75 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(connected, last);
+    }
+
+    /// Connect closure: `stalled` never complete, `failing` error, the rest succeed.
+    async fn attempt(
+        a: SocketAddr,
+        stalled: &[SocketAddr],
+        failing: &[SocketAddr],
+    ) -> io::Result<SocketAddr> {
+        if stalled.contains(&a) {
+            std::future::pending::<()>().await;
+        }
+        if failing.contains(&a) {
+            return Err(unreachable());
+        }
+        Ok(a)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_any_reaches_later_ipv4_while_ipv6_stalls() {
+        let (v6, v4_bad, v4_good) = (
+            addr("[2606:4700::1]:443"),
+            addr("1.1.1.1:443"),
+            addr("1.0.0.1:443"),
+        );
+        let (stalled, failing) = ([v6], [v4_bad]);
+        let connected = connect_any(&[v6, v4_bad, v4_good], |a| attempt(a, &stalled, &failing))
+            .await
+            .unwrap();
+        assert_eq!(connected, v4_good);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_any_reaches_later_ipv6_while_ipv4_stalls() {
+        let (v6_bad, v6_good, v4) = (
+            addr("[2606:4700::1]:443"),
+            addr("[2606:4700::2]:443"),
+            addr("1.1.1.1:443"),
+        );
+        let (stalled, failing) = ([v4], [v6_bad]);
+        let connected = connect_any(&[v4, v6_bad, v6_good], |a| attempt(a, &stalled, &failing))
+            .await
+            .unwrap();
+        assert_eq!(connected, v6_good);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_any_staggers_past_stalled_addresses() {
+        let addrs = [
+            addr("1.1.1.1:443"),
+            addr("1.0.0.1:443"),
+            addr("8.8.8.8:443"),
+        ];
+        let started = tokio::time::Instant::now();
+        let connected = connect_any(&addrs, |a| attempt(a, &addrs[..2], &[]))
+            .await
+            .unwrap();
+        assert_eq!(connected, addrs[2]);
+        assert_eq!(started.elapsed(), HAPPY_EYEBALLS_DELAY * 2);
+    }
+
+    #[test]
+    fn dial_order_alternates_families_ipv6_first() {
+        let (v4a, v4b, v4c, v6a) = (
+            addr("1.1.1.1:443"),
+            addr("1.0.0.1:443"),
+            addr("8.8.8.8:443"),
+            addr("[2606:4700::1]:443"),
+        );
+        assert_eq!(dial_order(&[v4a, v4b, v6a, v4c]), [v6a, v4a, v4b, v4c]);
     }
 
     #[tokio::test]
