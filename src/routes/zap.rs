@@ -244,11 +244,12 @@ where
 
             nostr_client.connect().await;
 
-            if let Err(e) = nostr_client.send_event(&zap_receipt).await {
-                error!("Failed to publish zap receipt to relays: {e}");
-            } else {
-                debug!("Published zap receipt to {} relays", relays.len());
-                published = true;
+            match crate::relay::accepted(nostr_client.send_event(&zap_receipt).await) {
+                Ok(accepted) => {
+                    debug!("Published zap receipt to {accepted} relays");
+                    published = true;
+                }
+                Err(e) => error!("Failed to publish zap receipt to relays: {e}"),
             }
 
             nostr_client.disconnect().await;

@@ -243,8 +243,10 @@ async fn process_pending_zap_receipt<DB>(
 
     // Try to publish zap receipt
     match publish_zap_receipt(db, nostr_keys, &zap, &invoice.invoice, preimage).await {
-        Ok(()) => {
-            debug!("Successfully published zap receipt for {}", payment_hash);
+        Ok(published) => {
+            if published {
+                debug!("Successfully published zap receipt for {}", payment_hash);
+            }
             if let Err(e) = db.delete_pending_zap_receipt(payment_hash).await {
                 error!(
                     "Failed to delete pending zap receipt {}: {}",
@@ -274,14 +276,14 @@ async fn process_pending_zap_receipt<DB>(
     }
 }
 
-/// Publish a zap receipt to nostr relays.
+/// Publish a zap receipt to nostr relays; `Ok(false)` when the request has no usable relay.
 async fn publish_zap_receipt<DB>(
     db: &DB,
     nostr_keys: &nostr::Keys,
     zap: &Zap,
     bolt11: &str,
     preimage: &str,
-) -> Result<(), anyhow::Error>
+) -> Result<bool, anyhow::Error>
 where
     DB: LnurlRepository + Clone + Send + Sync + 'static,
 {
@@ -296,7 +298,7 @@ where
             "No usable relays in zap request for {}, not publishing",
             zap.payment_hash
         );
-        return Ok(());
+        return Ok(false);
     }
 
     let nostr_client = crate::relay::client(nostr_keys.clone());
@@ -310,9 +312,7 @@ where
     let result = nostr_client.send_event(&zap_event).await;
     nostr_client.disconnect().await;
 
-    if let Err(e) = result {
-        return Err(anyhow::anyhow!("Failed to send zap event: {e}"));
-    }
+    let accepted = crate::relay::accepted(result)?;
 
     // Update the zap record with the zap event
     let mut updated_zap = zap.clone();
@@ -320,8 +320,8 @@ where
     updated_zap.updated_at = now_millis();
     db.upsert_zap(&updated_zap).await?;
 
-    debug!("Published zap receipt to {} relays", relays.len());
-    Ok(())
+    debug!("Published zap receipt to {accepted} relays");
+    Ok(true)
 }
 
 fn build_zap_receipt_event(
