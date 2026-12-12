@@ -1,17 +1,21 @@
 //! Outbound nostr relay policy: only public `wss://` relays are dialled.
 
+use std::fmt::{Debug, Display};
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use async_wsocket::futures_util::future::{Either, select};
 use async_wsocket::futures_util::stream::SplitSink;
 use async_wsocket::futures_util::{Sink, SinkExt, StreamExt, TryStreamExt};
 use async_wsocket::{ConnectionMode, Message, WebSocket};
 use nostr::types::url::Host;
 use nostr::util::BoxedFuture;
 use nostr::{Event, RelayUrl, TagStandard, Url};
+use nostr_sdk::pool::Output;
 use nostr_sdk::pool::transport::error::TransportError;
 use nostr_sdk::pool::transport::websocket::{WebSocketSink, WebSocketStream, WebSocketTransport};
 use tokio::net::TcpStream;
@@ -19,6 +23,8 @@ use tracing::warn;
 
 /// Maximum number of nostr relays to connect to when publishing zap receipts.
 const MAX_NOSTR_RELAYS: usize = 10;
+/// Head start given to IPv6 before IPv4 is tried in parallel (RFC 8305).
+const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
 
 fn is_public_ipv4(ip: Ipv4Addr) -> bool {
     let [a, b, c, _] = ip.octets();
@@ -102,11 +108,74 @@ pub fn client(keys: nostr::Keys) -> nostr_sdk::Client {
         .build()
 }
 
+/// Number of relays that accepted a sent event; an error if none did.
+pub fn accepted<T: Debug, E: Display>(result: Result<Output<T>, E>) -> anyhow::Result<usize> {
+    let output = result.map_err(|e| anyhow::anyhow!("failed to send event: {e}"))?;
+    if output.success.is_empty() {
+        let failed: Vec<String> = output
+            .failed
+            .iter()
+            .map(|(relay, reason)| format!("{relay}: {reason}"))
+            .collect();
+        anyhow::bail!("no relay accepted the event [{}]", failed.join("; "));
+    }
+    Ok(output.success.len())
+}
+
+async fn connect_sequential<T, F, Fut>(addrs: &[SocketAddr], connect: &F) -> io::Result<T>
+where
+    F: Fn(SocketAddr) -> Fut,
+    Fut: Future<Output = io::Result<T>>,
+{
+    let mut last_err = io::Error::new(io::ErrorKind::AddrNotAvailable, "no address to connect to");
+    for addr in addrs {
+        match connect(*addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+/// Connect to one of the given addresses, racing the first IPv6 and IPv4 (RFC 8305).
+async fn connect_any<T, F, Fut>(addrs: &[SocketAddr], connect: F) -> io::Result<T>
+where
+    F: Fn(SocketAddr) -> Fut,
+    Fut: Future<Output = io::Result<T>>,
+{
+    let (v6, v4): (Vec<SocketAddr>, Vec<SocketAddr>) = addrs.iter().partition(|a| a.is_ipv6());
+    let (Some((v6_first, v6_rest)), Some((v4_first, v4_rest))) =
+        (v6.split_first(), v4.split_first())
+    else {
+        return connect_sequential(addrs, &connect).await;
+    };
+
+    let v6_attempt = Box::pin(connect(*v6_first));
+    let v4_attempt = Box::pin(async {
+        tokio::time::sleep(HAPPY_EYEBALLS_DELAY).await;
+        connect(*v4_first).await
+    });
+    let other = match select(v6_attempt, v4_attempt).await {
+        Either::Left((Ok(stream), _)) | Either::Right((Ok(stream), _)) => return Ok(stream),
+        Either::Left((Err(_), v4_attempt)) => v4_attempt.await,
+        Either::Right((Err(_), v6_attempt)) => v6_attempt.await,
+    };
+    if let Ok(stream) = other {
+        return Ok(stream);
+    }
+
+    let rest: Vec<SocketAddr> = v6_rest.iter().chain(v4_rest).copied().collect();
+    match connect_sequential(&rest, &connect).await {
+        Err(_) if rest.is_empty() => other,
+        result => result,
+    }
+}
+
 fn refused(reason: &str) -> TransportError {
     TransportError::backend(io::Error::new(io::ErrorKind::PermissionDenied, reason))
 }
 
-/// Resolve the relay host, check every address, and connect to those addresses only.
+/// Resolve the relay host once, check every address, and connect to those addresses only.
 async fn dial(url: &Url) -> Result<WebSocket, TransportError> {
     if !is_allowed_url(url) {
         return Err(refused("relay URL not allowed"));
@@ -123,7 +192,7 @@ async fn dial(url: &Url) -> Result<WebSocket, TransportError> {
         return Err(refused("relay does not resolve to public addresses"));
     }
 
-    let tcp = TcpStream::connect(addrs.as_slice())
+    let tcp = connect_any(&addrs, TcpStream::connect)
         .await
         .map_err(TransportError::backend)?;
     let (stream, _) = Box::pin(tokio_tungstenite::client_async_tls(url.as_str(), tcp))
@@ -284,6 +353,92 @@ mod tests {
         let relays = zap_relays(&event);
         assert_eq!(relays.len(), MAX_NOSTR_RELAYS);
         assert_eq!(relays[0].as_str(), "wss://relay0.example.com");
+    }
+
+    fn addr(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    fn unreachable() -> io::Error {
+        io::Error::new(io::ErrorKind::ConnectionRefused, "refused")
+    }
+
+    #[tokio::test]
+    async fn connect_any_falls_back_to_ipv4_when_ipv6_stalls() {
+        let addrs = [addr("[2606:4700::1]:443"), addr("1.1.1.1:443")];
+        let connected = connect_any(&addrs, |a| async move {
+            if a.is_ipv6() {
+                std::future::pending::<()>().await;
+            }
+            Ok(a)
+        })
+        .await
+        .unwrap();
+        assert_eq!(connected, addrs[1]);
+    }
+
+    #[tokio::test]
+    async fn connect_any_prefers_ipv6_when_it_connects() {
+        let addrs = [addr("1.1.1.1:443"), addr("[2606:4700::1]:443")];
+        let connected = connect_any(&addrs, |a| async move { Ok(a) }).await.unwrap();
+        assert_eq!(connected, addrs[1]);
+    }
+
+    #[tokio::test]
+    async fn connect_any_tries_remaining_addresses() {
+        let addrs = [
+            addr("[2606:4700::1]:443"),
+            addr("1.1.1.1:443"),
+            addr("[2606:4700::2]:443"),
+            addr("1.0.0.1:443"),
+        ];
+        let last = addrs[3];
+        let connected = connect_any(&addrs, |a| async move {
+            if a == last { Ok(a) } else { Err(unreachable()) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(connected, last);
+
+        let single_family = [addr("1.1.1.1:443"), addr("1.0.0.1:443")];
+        let connected = connect_any(&single_family, |a| async move {
+            if a == last { Ok(a) } else { Err(unreachable()) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(connected, last);
+    }
+
+    #[tokio::test]
+    async fn connect_any_fails_when_every_address_fails() {
+        let addrs = [addr("[2606:4700::1]:443"), addr("1.1.1.1:443")];
+        let result: io::Result<SocketAddr> =
+            connect_any(&addrs, |_| async { Err(unreachable()) }).await;
+        assert!(result.is_err());
+        let result: io::Result<SocketAddr> = connect_any(&[], |a| async move { Ok(a) }).await;
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn accepted_requires_a_successful_relay() {
+        let relay = RelayUrl::parse("wss://relay.example.com").unwrap();
+
+        let mut output = Output::<()>::default();
+        output.failed.insert(relay.clone(), "timeout".to_string());
+        let err = accepted(Ok::<_, io::Error>(output))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("relay.example.com") && err.contains("timeout"),
+            "{err}"
+        );
+
+        assert!(accepted(Ok::<_, io::Error>(Output::<()>::default())).is_err());
+        assert!(accepted(Err::<Output<()>, _>(unreachable())).is_err());
+
+        let mut output = Output::<()>::default();
+        output.success.insert(relay);
+        assert_eq!(accepted(Ok::<_, io::Error>(output)).unwrap(), 1);
     }
 
     #[tokio::test]
