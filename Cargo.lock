@@ -2412,6 +2412,7 @@ version = "0.10.2-dev"
 dependencies = [
  "anyhow",
  "async-trait",
+ "async-wsocket",
  "axum 0.8.9",
  "axum-extra",
  "base64 0.22.1",
@@ -2434,6 +2435,7 @@ dependencies = [
  "sqlx",
  "thiserror 2.0.18",
  "tokio",
+ "tokio-tungstenite",
  "tower 0.5.3",
  "tower-http",
  "tracing",

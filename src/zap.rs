@@ -59,7 +59,7 @@ where
 
 // -- Background processor for publishing zap receipts to nostr relays ----------
 
-use nostr::{JsonUtil, TagStandard};
+use nostr::JsonUtil;
 use tracing::{debug, error, warn};
 
 /// Retry configuration for zap receipt publishing.
@@ -69,8 +69,6 @@ const RETRY_MULTIPLIER: f64 = 1.5;
 /// Maximum number of pending zap receipts to claim and process per poll cycle.
 const ZAP_RECEIPT_BATCH_LIMIT: u32 = 4;
 const MAX_RETRY_DURATION_MS: i64 = 14 * 24 * 60 * 60 * 1000; // 14 days
-/// Maximum number of nostr relays to connect to when publishing zap receipts.
-const MAX_NOSTR_RELAYS: usize = 10;
 
 #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 fn next_retry_delay(retry_count: i32) -> i64 {
@@ -245,8 +243,10 @@ async fn process_pending_zap_receipt<DB>(
 
     // Try to publish zap receipt
     match publish_zap_receipt(db, nostr_keys, &zap, &invoice.invoice, preimage).await {
-        Ok(()) => {
-            debug!("Successfully published zap receipt for {}", payment_hash);
+        Ok(published) => {
+            if published {
+                debug!("Successfully published zap receipt for {}", payment_hash);
+            }
             if let Err(e) = db.delete_pending_zap_receipt(payment_hash).await {
                 error!(
                     "Failed to delete pending zap receipt {}: {}",
@@ -276,14 +276,14 @@ async fn process_pending_zap_receipt<DB>(
     }
 }
 
-/// Publish a zap receipt to nostr relays.
+/// Publish a zap receipt to nostr relays; `Ok(false)` when the request has no usable relay.
 async fn publish_zap_receipt<DB>(
     db: &DB,
     nostr_keys: &nostr::Keys,
     zap: &Zap,
     bolt11: &str,
     preimage: &str,
-) -> Result<(), anyhow::Error>
+) -> Result<bool, anyhow::Error>
 where
     DB: LnurlRepository + Clone + Send + Sync + 'static,
 {
@@ -291,25 +291,17 @@ where
 
     let zap_event = build_zap_receipt_event(nostr_keys, zap, bolt11, preimage)?;
 
-    let relays: Vec<_> = zap_request
-        .tags
-        .iter()
-        .filter_map(|t| {
-            if let Some(TagStandard::Relays(r)) = t.as_standardized() {
-                Some(r.clone())
-            } else {
-                None
-            }
-        })
-        .flatten()
-        .take(MAX_NOSTR_RELAYS)
-        .collect();
+    let relays = crate::relay::zap_relays(&zap_request);
 
     if relays.is_empty() {
-        return Err(anyhow::anyhow!("No relays in zap request"));
+        warn!(
+            "No usable relays in zap request for {}, not publishing",
+            zap.payment_hash
+        );
+        return Ok(false);
     }
 
-    let nostr_client = nostr_sdk::Client::new(nostr_keys.clone());
+    let nostr_client = crate::relay::client(nostr_keys.clone());
     for r in &relays {
         if let Err(e) = nostr_client.add_relay(r).await {
             warn!("Failed to add relay {r}: {e}");
@@ -320,9 +312,7 @@ where
     let result = nostr_client.send_event(&zap_event).await;
     nostr_client.disconnect().await;
 
-    if let Err(e) = result {
-        return Err(anyhow::anyhow!("Failed to send zap event: {e}"));
-    }
+    let accepted = crate::relay::accepted(result)?;
 
     // Update the zap record with the zap event
     let mut updated_zap = zap.clone();
@@ -330,8 +320,8 @@ where
     updated_zap.updated_at = now_millis();
     db.upsert_zap(&updated_zap).await?;
 
-    debug!("Published zap receipt to {} relays", relays.len());
-    Ok(())
+    debug!("Published zap receipt to {accepted} relays");
+    Ok(true)
 }
 
 fn build_zap_receipt_event(
