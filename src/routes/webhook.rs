@@ -1002,6 +1002,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn webhook_wrong_length_signature_returns_unauthorized() {
+        let repo = MockRepository::default();
+        let (trigger, _rx) = watch::channel(());
+
+        let body = Bytes::from(b"{}".to_vec());
+        for sig in ["abcd".to_string(), "00".repeat(33)] {
+            let mut headers = HeaderMap::new();
+            headers.insert("X-Spark-Signature", sig.parse().unwrap());
+
+            let result =
+                process_webhook(&repo, TEST_WEBHOOK_SECRET, &trigger, &headers, &body).await;
+            let Err((status, _)) = result else {
+                panic!("expected error");
+            };
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+    }
+
+    #[tokio::test]
     async fn webhook_invalid_json_returns_bad_request() {
         let repo = MockRepository::default();
         let (trigger, _rx) = watch::channel(());
