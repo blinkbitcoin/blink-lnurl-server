@@ -262,21 +262,28 @@ where
                 Json(json!({"error": "internal server error"})),
             )
         })?;
-        zap.zap_event = Some(zap_receipt_json.clone());
-        zap.updated_at = now_millis();
-        state.db.upsert_zap(&zap).await.map_err(|e| {
-            error!("failed to save zap receipt: {}", e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": "internal server error"})),
-            )
-        })?;
+        if should_store_receipt(!relays.is_empty(), published) {
+            zap.zap_event = Some(zap_receipt_json.clone());
+            zap.updated_at = now_millis();
+            state.db.upsert_zap(&zap).await.map_err(|e| {
+                error!("failed to save zap receipt: {}", e);
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": "internal server error"})),
+                )
+            })?;
+        }
 
         Ok(Json(PublishZapReceiptResponse {
             published,
             zap_receipt: zap_receipt_json,
         }))
     }
+}
+
+/// A receipt is stored once published, or when no usable relay means it never can be.
+fn should_store_receipt(has_usable_relays: bool, published: bool) -> bool {
+    published || !has_usable_relays
 }
 
 pub(super) fn validate_nostr_zap_request(
@@ -359,7 +366,7 @@ pub(super) fn validate_nostr_zap_request(
 
 #[cfg(test)]
 mod tests {
-    use super::validate_nostr_zap_request;
+    use super::{should_store_receipt, validate_nostr_zap_request};
     use nostr::{EventBuilder, Keys, Kind};
 
     #[test]
@@ -383,5 +390,12 @@ mod tests {
             .unwrap();
 
         assert!(validate_nostr_zap_request(21_000, &event).is_ok());
+    }
+
+    #[test]
+    fn receipt_is_not_stored_when_no_relay_accepted_it() {
+        assert!(should_store_receipt(true, true));
+        assert!(!should_store_receipt(true, false));
+        assert!(should_store_receipt(false, false));
     }
 }
