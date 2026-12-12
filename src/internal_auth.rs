@@ -441,7 +441,7 @@ mod tests {
         let wrong_alg = encode(
             &hs_header,
             &valid_claims(&serde_json::json!("blink:accounts:read")),
-            &EncodingKey::from_secret(b"not-the-internal-secret"),
+            &EncodingKey::from_secret(b"not-the-internal-secret").expect("HMAC key builds"),
         )
         .expect("HS256 token signs for negative test");
         let mut invalid_signature = valid_test_token();
