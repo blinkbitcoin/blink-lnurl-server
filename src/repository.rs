@@ -487,6 +487,18 @@ pub trait LnurlRepository {
         claim: &StatementClaim,
     ) -> Result<bool, LnurlRepositoryError>;
 
+    /// Test-only: the reporting log of mode changes, as `(mode, mode_source)`.
+    #[cfg(test)]
+    async fn list_spark_mode_changes(&self) -> Result<Vec<(String, String)>, LnurlRepositoryError> {
+        Err(provider_neutral_not_implemented())
+    }
+
+    /// Test-only: how many server-initiated transfers of this kind were logged.
+    #[cfg(test)]
+    async fn count_identifier_transfers(&self, _kind: &str) -> Result<i64, LnurlRepositoryError> {
+        Err(provider_neutral_not_implemented())
+    }
+
     /// Delete claims whose `expires_at` is before `now`.
     async fn delete_expired_signed_messages(&self, now: i64) -> Result<u64, LnurlRepositoryError>;
 
@@ -3188,6 +3200,143 @@ pub mod shared_tests {
             db.get_spark_account_mode(anon).await.unwrap().unwrap().mode,
             Some(AccountMode::Anon),
             "a server-initiated call must never overwrite a user-set mode"
+        );
+    }
+
+    pub async fn mode_changes_are_logged_once_per_change<DB>(db: &DB)
+    where
+        DB: LnurlRepository + Clone + Send + Sync + 'static,
+    {
+        // The reporting log keeps every change, with no key: a first mode is a
+        // signup, a different mode later is a switch, and a write that leaves
+        // the mode as it was is not a change.
+        let pubkey = "spark_mode_log_pubkey";
+        let before = db.list_spark_mode_changes().await.unwrap().len();
+
+        db.upsert_spark_mode(&mode_update(pubkey, AccountMode::Enhanced, 1_700_000_000))
+            .await
+            .unwrap();
+        db.upsert_spark_mode(&mode_update(pubkey, AccountMode::Enhanced, 1_700_000_000))
+            .await
+            .expect("an identical retry is idempotent");
+        db.upsert_spark_mode(&mode_update(pubkey, AccountMode::Enhanced, 1_700_000_100))
+            .await
+            .unwrap();
+        db.upsert_spark_mode(&mode_update(pubkey, AccountMode::Anon, 1_700_000_200))
+            .await
+            .unwrap();
+        assert!(matches!(
+            db.upsert_spark_mode(&mode_update(pubkey, AccountMode::Enhanced, 1_700_000_150))
+                .await,
+            Err(LnurlRepositoryError::StaleModeTimestamp)
+        ));
+
+        let logged = db.list_spark_mode_changes().await.unwrap();
+        assert_eq!(
+            logged[before..].to_vec(),
+            vec![
+                (
+                    "enhanced".to_string(),
+                    ModeSource::Signup.as_str().to_string()
+                ),
+                ("anon".to_string(), ModeSource::Switch.as_str().to_string()),
+            ],
+            "one row per change; retries, same-mode writes and refused writes log nothing"
+        );
+    }
+
+    pub async fn migration_fill_is_logged_once<DB>(db: &DB)
+    where
+        DB: LnurlRepository + Clone + Send + Sync + 'static,
+    {
+        let pubkey = "spark_mode_log_migration_pubkey";
+        db.upsert_spark_registration(&NewSparkRegistration {
+            claim: None,
+            account_id: None,
+            pubkey: pubkey.to_string(),
+            identifier: NewAccountIdentifier {
+                domain: "migration-log.example.com".to_string(),
+                identifier: "migrationlog".to_string(),
+                identifier_kind: AccountIdentifierKind::Username,
+                description: "untyped".to_string(),
+            },
+        })
+        .await
+        .unwrap();
+        let before = db.list_spark_mode_changes().await.unwrap().len();
+
+        db.set_spark_mode_enhanced_if_unset(pubkey).await.unwrap();
+        db.set_spark_mode_enhanced_if_unset(pubkey).await.unwrap();
+
+        let logged = db.list_spark_mode_changes().await.unwrap();
+        assert_eq!(
+            logged[before..].to_vec(),
+            vec![(
+                "enhanced".to_string(),
+                ModeSource::Migration.as_str().to_string()
+            )],
+            "only the call that fills the unset mode is a change"
+        );
+    }
+
+    pub async fn blink_to_spark_transfer_is_logged<DB>(db: &DB)
+    where
+        DB: LnurlRepository + Clone + Send + Sync + 'static,
+    {
+        let source_account_id = generate_account_id(AccountProvider::Blink);
+        db.create_blink_account(&NewBlinkAccount {
+            account_id: Some(source_account_id.clone()),
+            blink_account_id: "blink_transfer_log_account".to_string(),
+            btc_wallet_id: "blink_transfer_log_btc".to_string(),
+            usd_wallet_id: "blink_transfer_log_usd".to_string(),
+            default_wallet: WalletKind::Btc,
+            identifiers: vec![NewAccountIdentifier {
+                domain: "blink-transfer-log.example.com".to_string(),
+                identifier: "logblink".to_string(),
+                identifier_kind: AccountIdentifierKind::Username,
+                description: "before".to_string(),
+            }],
+        })
+        .await
+        .unwrap();
+        let before = db
+            .count_identifier_transfers("blink_to_spark")
+            .await
+            .unwrap();
+
+        db.transfer_blink_identifier_to_spark(&BlinkToSparkIdentifierTransfer {
+            domain: "blink-transfer-log.example.com".to_string(),
+            identifier: "logblink".to_string(),
+            source_account_id: source_account_id.clone(),
+            destination_spark_pubkey: "spark_transfer_log_destination".to_string(),
+            description: "after".to_string(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            db.count_identifier_transfers("blink_to_spark")
+                .await
+                .unwrap(),
+            before.saturating_add(1)
+        );
+
+        // A refused transfer logs nothing.
+        assert!(
+            db.transfer_blink_identifier_to_spark(&BlinkToSparkIdentifierTransfer {
+                domain: "blink-transfer-log.example.com".to_string(),
+                identifier: "logblink".to_string(),
+                source_account_id,
+                destination_spark_pubkey: "spark_transfer_log_other".to_string(),
+                description: "again".to_string(),
+            })
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            db.count_identifier_transfers("blink_to_spark")
+                .await
+                .unwrap(),
+            before.saturating_add(1)
         );
     }
 
