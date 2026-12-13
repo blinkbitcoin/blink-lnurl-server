@@ -1,3 +1,14 @@
+# [blink-lnurl-server release v0.10.2](https://github.com/blinkbitcoin/blink-lnurl-server/releases/tag/0.10.2)
+
+
+### Bug Fixes
+
+- Only dial public wss:// relays (#65)
+
+### Miscellaneous Tasks
+
+- Bump jsonwebtoken from 10.4 to 12 to clear RUSTSEC-2026-0620 (#64)
+
 # [blink-lnurl-server release v0.10.1](https://github.com/blinkbitcoin/blink-lnurl-server/releases/tag/0.10.1)
 
 
