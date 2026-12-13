@@ -225,27 +225,17 @@ where
             }
         };
 
-        let relays: Vec<_> = zap_request
-            .tags
-            .iter()
-            .filter_map(|t| {
-                if let Some(TagStandard::Relays(r)) = t.as_standardized() {
-                    Some(r.clone())
-                } else {
-                    None
-                }
-            })
-            .flatten()
-            .take(super::MAX_NOSTR_RELAYS)
-            .collect();
+        let relays = crate::relay::zap_relays(&zap_request);
 
-        if !relays.is_empty() {
+        if relays.is_empty() {
+            warn!("No usable relays in zap request for {payment_hash}, not publishing");
+        } else {
             // The nostr keys are not really needed here, but we use them to create the client
             let publish_nostr_keys = match &state.nostr_keys {
                 Some(keys) => keys.clone(),
                 None => Keys::generate(),
             };
-            let nostr_client = nostr_sdk::Client::new(publish_nostr_keys);
+            let nostr_client = crate::relay::client(publish_nostr_keys);
             for r in &relays {
                 if let Err(e) = nostr_client.add_relay(r).await {
                     warn!("Failed to add relay {r}: {e}");
@@ -254,11 +244,12 @@ where
 
             nostr_client.connect().await;
 
-            if let Err(e) = nostr_client.send_event(&zap_receipt).await {
-                error!("Failed to publish zap receipt to relays: {e}");
-            } else {
-                debug!("Published zap receipt to {} relays", relays.len());
-                published = true;
+            match crate::relay::accepted(nostr_client.send_event(&zap_receipt).await) {
+                Ok(accepted) => {
+                    debug!("Published zap receipt to {accepted} relays");
+                    published = true;
+                }
+                Err(e) => error!("Failed to publish zap receipt to relays: {e}"),
             }
 
             nostr_client.disconnect().await;
@@ -271,21 +262,28 @@ where
                 Json(json!({"error": "internal server error"})),
             )
         })?;
-        zap.zap_event = Some(zap_receipt_json.clone());
-        zap.updated_at = now_millis();
-        state.db.upsert_zap(&zap).await.map_err(|e| {
-            error!("failed to save zap receipt: {}", e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": "internal server error"})),
-            )
-        })?;
+        if should_store_receipt(!relays.is_empty(), published) {
+            zap.zap_event = Some(zap_receipt_json.clone());
+            zap.updated_at = now_millis();
+            state.db.upsert_zap(&zap).await.map_err(|e| {
+                error!("failed to save zap receipt: {}", e);
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": "internal server error"})),
+                )
+            })?;
+        }
 
         Ok(Json(PublishZapReceiptResponse {
             published,
             zap_receipt: zap_receipt_json,
         }))
     }
+}
+
+/// A receipt is stored once published, or when no usable relay means it never can be.
+fn should_store_receipt(has_usable_relays: bool, published: bool) -> bool {
+    published || !has_usable_relays
 }
 
 pub(super) fn validate_nostr_zap_request(
@@ -368,7 +366,7 @@ pub(super) fn validate_nostr_zap_request(
 
 #[cfg(test)]
 mod tests {
-    use super::validate_nostr_zap_request;
+    use super::{should_store_receipt, validate_nostr_zap_request};
     use nostr::{EventBuilder, Keys, Kind};
 
     #[test]
@@ -392,5 +390,12 @@ mod tests {
             .unwrap();
 
         assert!(validate_nostr_zap_request(21_000, &event).is_ok());
+    }
+
+    #[test]
+    fn receipt_is_not_stored_when_no_relay_accepted_it() {
+        assert!(should_store_receipt(true, true));
+        assert!(!should_store_receipt(true, false));
+        assert!(should_store_receipt(false, false));
     }
 }

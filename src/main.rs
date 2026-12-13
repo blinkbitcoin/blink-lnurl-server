@@ -37,6 +37,7 @@ mod models;
 mod postgresql;
 mod providers;
 mod rate_limit;
+mod relay;
 mod repository;
 mod routes;
 mod signed_message;
