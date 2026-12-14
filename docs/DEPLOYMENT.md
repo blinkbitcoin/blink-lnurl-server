@@ -66,8 +66,9 @@ Minimum production-oriented settings usually include:
 | `LNURL_SSP_AUTH_SEED` | Stable hex-encoded 32-byte Spark SSP authentication seed. |
 | `LNURL_SPARK_NETWORK` | Optional Spark/LNURL network override when a deployment must differ from the `DEPLOYMENT_ENV` default. |
 | `LNURL_BLINK_GRAPHQL_ENDPOINT` | Optional Blink GraphQL override when a deployment must differ from the `DEPLOYMENT_ENV` default. |
-| `LNURL_INTERNAL_JWKS_URL` or `LNURL_INTERNAL_JWKS_PATH` | JWKS source for internal Blink Core JWT authentication, when `/internal/...` routes are used. |
+| `LNURL_INTERNAL_JWKS_URL`, `LNURL_INTERNAL_JWKS_PATH`, or `LNURL_INTERNAL_JWKS_JSON` | JWKS source for internal Blink Core JWT authentication, when `/internal/...` routes are used. |
 | `LNURL_INTERNAL_JWT_ISSUER` and `LNURL_INTERNAL_JWT_AUDIENCE` | Expected issuer and audience for internal RS256 JWTs. |
+| `LNURL_INTERNAL_SECONDARY_JWT_ISSUER` and `LNURL_INTERNAL_SECONDARY_JWKS_{PATH,JSON,URL}` | Optional second issuer+JWKS pair accepted during zero-downtime issuer/key migrations; each JWKS is bound to its own issuer. |
 
 For managed deployments, set secrets in the deployment platform rather than committing them to the repository.
 

@@ -32,8 +32,13 @@ No `.env.example` or `.env.sample` file is present. The variables below are deri
 | `LNURL_WEBHOOK_DELIVERY_TTL_DAYS` | Optional | `90` | Number of days to retain webhook delivery rows before cleanup. |
 | `LNURL_BLINK_GRAPHQL_ENDPOINT` | Optional in `production`/`staging`, required in `local` | unset | Explicit Blink GraphQL endpoint override. When unset, startup uses the `DEPLOYMENT_ENV` default endpoint for production/staging and fails closed for `local`. |
 | `LNURL_INTERNAL_JWKS_URL` | Optional | unset | URL to fetch Blink Core internal-auth JWKS from at startup. |
-| `LNURL_INTERNAL_JWKS_PATH` | Optional | unset | Local path to read Blink Core internal-auth JWKS from at startup. Takes precedence over `LNURL_INTERNAL_JWKS_URL`. |
+| `LNURL_INTERNAL_JWKS_PATH` | Optional | unset | Local path to read Blink Core internal-auth JWKS from at startup. Takes precedence over `LNURL_INTERNAL_JWKS_JSON` and `LNURL_INTERNAL_JWKS_URL`. |
+| `LNURL_INTERNAL_JWKS_JSON` | Optional | unset | Inline JSON JWKS for Blink Core internal-auth JWTs. Takes precedence over `LNURL_INTERNAL_JWKS_URL`. |
 | `LNURL_INTERNAL_JWT_ISSUER` | Optional | unset | Expected issuer for RS256 internal-auth JWTs. Required, with an audience and JWKS source, for `/internal/...` routes to authorize requests. |
+| `LNURL_INTERNAL_SECONDARY_JWKS_URL` | Optional | unset | Optional secondary JWKS URL accepted alongside the primary issuer during key/issuer migration. |
+| `LNURL_INTERNAL_SECONDARY_JWKS_PATH` | Optional | unset | Optional secondary local JWKS path. Takes precedence over `LNURL_INTERNAL_SECONDARY_JWKS_JSON` and `LNURL_INTERNAL_SECONDARY_JWKS_URL`. |
+| `LNURL_INTERNAL_SECONDARY_JWKS_JSON` | Optional | unset | Optional secondary inline JSON JWKS. Takes precedence over `LNURL_INTERNAL_SECONDARY_JWKS_URL`. |
+| `LNURL_INTERNAL_SECONDARY_JWT_ISSUER` | Optional | unset | Expected issuer bound to the secondary internal-auth JWKS. If any secondary setting is provided, both issuer and a valid JWKS source are required or `/internal/...` fails closed. |
 | `LNURL_INTERNAL_JWT_AUDIENCE` | Optional | unset | Expected audience for RS256 internal-auth JWTs. Required, with an issuer and JWKS source, for `/internal/...` routes to authorize requests. |
 | `LNURL_PROXYCHECK_API_KEY` | Optional | unset | proxycheck.io API key used to resolve the country stored as compliance evidence for Enhanced accounts. While unset, no lookup is ever performed and the country columns stay NULL. |
 | `LNURL_PROXYCHECK_URL` | Optional | `https://proxycheck.io/v2` | Base URL of the proxycheck.io lookup API. |

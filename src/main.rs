@@ -157,9 +157,29 @@ struct Args {
     #[arg(long)]
     pub internal_jwks_path: Option<String>,
 
+    /// Inline JSON JWKS for Blink Core internal-auth JWTs.
+    #[arg(long)]
+    pub internal_jwks_json: Option<String>,
+
     /// Expected issuer for Blink Core internal-auth JWTs.
     #[arg(long)]
     pub internal_jwt_issuer: Option<String>,
+
+    /// Optional secondary JWKS URL accepted alongside the primary issuer during migration.
+    #[arg(long)]
+    pub internal_secondary_jwks_url: Option<String>,
+
+    /// Optional secondary JWKS file path accepted alongside the primary issuer during migration.
+    #[arg(long)]
+    pub internal_secondary_jwks_path: Option<String>,
+
+    /// Optional secondary inline JSON JWKS accepted alongside the primary issuer during migration.
+    #[arg(long)]
+    pub internal_secondary_jwks_json: Option<String>,
+
+    /// Expected issuer for the optional secondary internal-auth JWKS.
+    #[arg(long)]
+    pub internal_secondary_jwt_issuer: Option<String>,
 
     /// Expected audience for Blink Core internal-auth JWTs.
     #[arg(long)]
@@ -696,46 +716,117 @@ where
     Ok(())
 }
 
+fn non_empty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+async fn load_jwks_source(
+    label: &str,
+    path: Option<&str>,
+    json: Option<&str>,
+    url: Option<&str>,
+) -> Option<String> {
+    if let Some(path) = path {
+        match std::fs::read_to_string(path) {
+            Ok(jwks) => Some(jwks),
+            Err(e) => {
+                error!("failed to read {label} internal JWKS from {path}: {e}");
+                None
+            }
+        }
+    } else if let Some(jwks) = json {
+        Some(jwks.to_string())
+    } else if let Some(url) = url {
+        match reqwest::Client::new().get(url).send().await {
+            Ok(response) => match response.error_for_status() {
+                Ok(response) => match response.text().await {
+                    Ok(jwks) => Some(jwks),
+                    Err(e) => {
+                        error!(
+                            "failed to read {label} internal JWKS response body from {url}: {e}"
+                        );
+                        None
+                    }
+                },
+                Err(e) => {
+                    error!("failed to fetch {label} internal JWKS from {url}: {e}");
+                    None
+                }
+            },
+            Err(e) => {
+                error!("failed to fetch {label} internal JWKS from {url}: {e}");
+                None
+            }
+        }
+    } else {
+        debug!("{label} internal auth JWKS source not configured; /internal fails closed");
+        None
+    }
+}
+
 async fn load_internal_auth_state(args: &Args) -> Option<Arc<internal_auth::InternalAuthState>> {
     let (Some(issuer), Some(audience)) = (
-        args.internal_jwt_issuer.clone(),
-        args.internal_jwt_audience.clone(),
+        non_empty(args.internal_jwt_issuer.as_deref()),
+        non_empty(args.internal_jwt_audience.as_deref()),
     ) else {
         debug!("internal auth issuer/audience not fully configured; /internal fails closed");
         return None;
     };
 
-    let jwks_json = if let Some(path) = &args.internal_jwks_path {
-        match std::fs::read_to_string(path) {
-            Ok(jwks) => Some(jwks),
-            Err(e) => {
-                error!("failed to read internal JWKS from {path}: {e}");
-                None
-            }
-        }
-    } else if let Some(url) = &args.internal_jwks_url {
-        match reqwest::Client::new().get(url).send().await {
-            Ok(response) => match response.text().await {
-                Ok(jwks) => Some(jwks),
-                Err(e) => {
-                    error!("failed to read internal JWKS response body from {url}: {e}");
-                    None
-                }
-            },
-            Err(e) => {
-                error!("failed to fetch internal JWKS from {url}: {e}");
-                None
-            }
-        }
-    } else {
-        debug!("internal auth JWKS source not configured; /internal fails closed");
-        None
-    }?;
+    let primary_jwks = load_jwks_source(
+        "primary",
+        non_empty(args.internal_jwks_path.as_deref()),
+        non_empty(args.internal_jwks_json.as_deref()),
+        non_empty(args.internal_jwks_url.as_deref()),
+    )
+    .await?;
 
-    match internal_auth::InternalAuthState::from_jwks_json(&jwks_json, issuer, audience) {
+    let primary =
+        match internal_auth::TrustedIssuer::from_jwks_json(&primary_jwks, issuer.to_string()) {
+            Ok(trusted) => trusted,
+            Err(e) => {
+                error!("failed to parse primary internal JWKS; /internal fails closed: {e}");
+                return None;
+            }
+        };
+
+    let mut issuers = vec![primary];
+
+    let secondary_issuer = non_empty(args.internal_secondary_jwt_issuer.as_deref());
+    let secondary_path = non_empty(args.internal_secondary_jwks_path.as_deref());
+    let secondary_json = non_empty(args.internal_secondary_jwks_json.as_deref());
+    let secondary_url = non_empty(args.internal_secondary_jwks_url.as_deref());
+    let has_secondary = secondary_issuer.is_some()
+        || secondary_path.is_some()
+        || secondary_json.is_some()
+        || secondary_url.is_some();
+
+    if has_secondary {
+        let Some(secondary_issuer) = secondary_issuer else {
+            error!(
+                "secondary internal JWKS configured without LNURL_INTERNAL_SECONDARY_JWT_ISSUER; /internal fails closed"
+            );
+            return None;
+        };
+        let secondary_jwks =
+            load_jwks_source("secondary", secondary_path, secondary_json, secondary_url).await?;
+        let secondary = match internal_auth::TrustedIssuer::from_jwks_json(
+            &secondary_jwks,
+            secondary_issuer.to_string(),
+        ) {
+            Ok(trusted) => trusted,
+            Err(e) => {
+                error!("failed to parse secondary internal JWKS; /internal fails closed: {e}");
+                return None;
+            }
+        };
+        issuers.push(secondary);
+    }
+
+    match internal_auth::InternalAuthState::from_issuers(issuers, audience.to_string()) {
         Ok(state) => Some(Arc::new(state)),
         Err(e) => {
-            error!("failed to parse internal JWKS; /internal fails closed: {e}");
+            error!("failed to initialize internal auth state; /internal fails closed: {e}");
             None
         }
     }
@@ -1028,5 +1119,68 @@ mod tests {
             build_blink_webhook_url(&args).expect("configured webhook domain should build URL");
 
         assert_eq!(url, "https://lnurl.example/webhook/blink");
+    }
+
+    #[tokio::test]
+    async fn load_internal_auth_state_supports_inline_json_and_secondary_issuer() {
+        let mut args = default_args();
+        args.internal_jwt_issuer = Some("https://issuer.internal.test".to_string());
+        args.internal_jwt_audience = Some("lnurl-server.internal.test".to_string());
+        args.internal_jwks_json =
+            Some(include_str!("../tests/fixtures/internal_auth_jwks.json").to_string());
+        args.internal_secondary_jwt_issuer = Some("blink-core".to_string());
+        args.internal_secondary_jwks_json =
+            Some(include_str!("../tests/fixtures/internal_auth_secondary_jwks.json").to_string());
+
+        let state = load_internal_auth_state(&args)
+            .await
+            .expect("inline primary + secondary JWKS should load");
+
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+        header.kid = Some("blink-internal-secondary-test-key".to_string());
+        let token = jsonwebtoken::encode(
+            &header,
+            &serde_json::json!({
+                "sub": "blink-core",
+                "iss": "blink-core",
+                "aud": "lnurl-server.internal.test",
+                "exp": 4_102_444_800_u64,
+                "nbf": 1_700_000_000_u64,
+                "scope": internal_auth::SCOPE_BLINK_ACCOUNTS_READ,
+            }),
+            &jsonwebtoken::EncodingKey::from_rsa_pem(include_bytes!(
+                "../tests/fixtures/internal_auth_secondary_private.pem"
+            ))
+            .expect("secondary key parses"),
+        )
+        .expect("token signs");
+
+        let principal = internal_auth::validate_internal_token(&state, &token)
+            .expect("secondary issuer token should validate");
+        assert!(
+            principal
+                .scopes
+                .contains(internal_auth::SCOPE_BLINK_ACCOUNTS_READ)
+        );
+    }
+
+    #[tokio::test]
+    async fn load_internal_auth_state_fails_closed_on_incomplete_secondary_config() {
+        let mut missing_jwks = default_args();
+        missing_jwks.internal_jwt_issuer = Some("https://issuer.internal.test".to_string());
+        missing_jwks.internal_jwt_audience = Some("lnurl-server.internal.test".to_string());
+        missing_jwks.internal_jwks_json =
+            Some(include_str!("../tests/fixtures/internal_auth_jwks.json").to_string());
+        missing_jwks.internal_secondary_jwt_issuer = Some("blink-core".to_string());
+        assert!(load_internal_auth_state(&missing_jwks).await.is_none());
+
+        let mut missing_issuer = default_args();
+        missing_issuer.internal_jwt_issuer = Some("https://issuer.internal.test".to_string());
+        missing_issuer.internal_jwt_audience = Some("lnurl-server.internal.test".to_string());
+        missing_issuer.internal_jwks_json =
+            Some(include_str!("../tests/fixtures/internal_auth_jwks.json").to_string());
+        missing_issuer.internal_secondary_jwks_json =
+            Some(include_str!("../tests/fixtures/internal_auth_secondary_jwks.json").to_string());
+        assert!(load_internal_auth_state(&missing_issuer).await.is_none());
     }
 }

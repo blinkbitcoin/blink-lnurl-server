@@ -25,9 +25,14 @@ pub const SCOPE_BLINK_SETTLEMENTS_WRITE: &str = "blink:settlements:write";
 pub const SCOPE_BLINK_TRANSFERS_WRITE: &str = "blink:transfers:write";
 
 #[derive(Debug, Clone)]
-pub struct InternalAuthState {
-    keys: HashMap<String, DecodingKey>,
+pub struct TrustedIssuer {
     issuer: String,
+    keys: HashMap<String, DecodingKey>,
+}
+
+#[derive(Debug, Clone)]
+pub struct InternalAuthState {
+    issuers: Vec<TrustedIssuer>,
     audience: String,
 }
 
@@ -49,6 +54,14 @@ pub struct InternalClaims {
 pub enum InternalAuthError {
     #[error("invalid JWKS: {0}")]
     InvalidJwks(serde_json::Error),
+    #[error("JWKS contains no keys")]
+    EmptyJwks,
+    #[error("internal JWT issuer must not be empty")]
+    EmptyIssuer,
+    #[error("internal JWT audience must not be empty")]
+    EmptyAudience,
+    #[error("at least one trusted issuer is required")]
+    EmptyIssuers,
     #[error("JWKS key missing kid")]
     MissingKid,
     #[error("invalid JWKS key: {0}")]
@@ -67,26 +80,49 @@ pub enum InternalAuthError {
     InvalidToken(jsonwebtoken::errors::Error),
 }
 
+impl TrustedIssuer {
+    pub fn from_jwks_json(jwks_json: &str, issuer: String) -> Result<Self, InternalAuthError> {
+        if issuer.trim().is_empty() {
+            return Err(InternalAuthError::EmptyIssuer);
+        }
+        let jwks: JwkSet =
+            serde_json::from_str(jwks_json).map_err(InternalAuthError::InvalidJwks)?;
+        if jwks.keys.is_empty() {
+            return Err(InternalAuthError::EmptyJwks);
+        }
+        let mut keys = HashMap::new();
+        for jwk in &jwks.keys {
+            let Some(kid) = jwk.common.key_id.clone().filter(|k| !k.trim().is_empty()) else {
+                return Err(InternalAuthError::MissingKid);
+            };
+            keys.insert(kid, decoding_key_from_jwk(jwk)?);
+        }
+        Ok(Self { issuer, keys })
+    }
+}
+
 impl InternalAuthState {
+    #[cfg(test)]
     pub fn from_jwks_json(
         jwks_json: &str,
         issuer: String,
         audience: String,
     ) -> Result<Self, InternalAuthError> {
-        let jwks: JwkSet =
-            serde_json::from_str(jwks_json).map_err(InternalAuthError::InvalidJwks)?;
-        let mut keys = HashMap::new();
-        for jwk in &jwks.keys {
-            let Some(kid) = jwk.common.key_id.clone() else {
-                return Err(InternalAuthError::MissingKid);
-            };
-            keys.insert(kid, decoding_key_from_jwk(jwk)?);
+        let trusted = TrustedIssuer::from_jwks_json(jwks_json, issuer)?;
+        Self::from_issuers(vec![trusted], audience)
+    }
+
+    pub fn from_issuers(
+        issuers: Vec<TrustedIssuer>,
+        audience: String,
+    ) -> Result<Self, InternalAuthError> {
+        if issuers.is_empty() {
+            return Err(InternalAuthError::EmptyIssuers);
         }
-        Ok(Self {
-            keys,
-            issuer,
-            audience,
-        })
+        if audience.trim().is_empty() {
+            return Err(InternalAuthError::EmptyAudience);
+        }
+        Ok(Self { issuers, audience })
     }
 }
 
@@ -128,21 +164,35 @@ pub fn validate_internal_token(
         return Err(InternalAuthError::UnsupportedAlgorithm);
     }
     let kid = header.kid.ok_or(InternalAuthError::MissingTokenKid)?;
-    let key = state.keys.get(&kid).ok_or(InternalAuthError::UnknownKid)?;
 
-    let mut validation = Validation::new(Algorithm::RS256);
-    validation.validate_nbf = true;
-    validation.set_issuer(&[state.issuer.as_str()]);
-    validation.set_audience(&[state.audience.as_str()]);
-    validation.set_required_spec_claims(&["exp", "nbf", "iss", "aud"]);
+    let mut last_error = None;
+    for trusted in &state.issuers {
+        let Some(key) = trusted.keys.get(&kid) else {
+            continue;
+        };
 
-    let token_data = decode::<InternalClaims>(token, key, &validation)
-        .map_err(InternalAuthError::InvalidToken)?;
-    let scopes = parse_scopes(&token_data.claims);
-    Ok(InternalPrincipal {
-        subject: token_data.claims.sub,
-        scopes,
-    })
+        // Bind each JWKS strictly to its configured issuer so keys cannot cross-mint.
+        let mut validation = Validation::new(Algorithm::RS256);
+        validation.validate_nbf = true;
+        validation.set_issuer(&[trusted.issuer.as_str()]);
+        validation.set_audience(&[state.audience.as_str()]);
+        validation.set_required_spec_claims(&["exp", "nbf", "iss", "aud"]);
+
+        match decode::<InternalClaims>(token, key, &validation) {
+            Ok(token_data) => {
+                let scopes = parse_scopes(&token_data.claims);
+                return Ok(InternalPrincipal {
+                    subject: token_data.claims.sub,
+                    scopes,
+                });
+            }
+            Err(err) => {
+                last_error = Some(InternalAuthError::InvalidToken(err));
+            }
+        }
+    }
+
+    Err(last_error.unwrap_or(InternalAuthError::UnknownKid))
 }
 
 pub fn require_scope(
@@ -517,6 +567,98 @@ mod tests {
                 TEST_AUDIENCE.to_string(),
             ),
             Err(InternalAuthError::InvalidJwks(_))
+        ));
+        assert!(matches!(
+            InternalAuthState::from_jwks_json(
+                r#"{"keys":[]}"#,
+                TEST_ISSUER.to_string(),
+                TEST_AUDIENCE.to_string(),
+            ),
+            Err(InternalAuthError::EmptyJwks)
+        ));
+    }
+
+    #[test]
+    fn internal_auth_accepts_primary_and_secondary_issuers_with_bound_keys() {
+        const SECONDARY_KID: &str = "blink-internal-secondary-test-key";
+        const SECONDARY_ISSUER: &str = "blink-core";
+
+        let primary = TrustedIssuer::from_jwks_json(
+            include_str!("../tests/fixtures/internal_auth_jwks.json"),
+            TEST_ISSUER.to_string(),
+        )
+        .expect("primary JWKS fixture must load");
+        let secondary = TrustedIssuer::from_jwks_json(
+            include_str!("../tests/fixtures/internal_auth_secondary_jwks.json"),
+            SECONDARY_ISSUER.to_string(),
+        )
+        .expect("secondary JWKS fixture must load");
+        let state =
+            InternalAuthState::from_issuers(vec![primary, secondary], TEST_AUDIENCE.to_string())
+                .expect("dual-issuer auth state must build");
+
+        let primary_token = valid_test_token();
+        let primary_principal =
+            validate_internal_token(&state, &primary_token).expect("primary issuer token passes");
+        assert!(
+            primary_principal
+                .scopes
+                .contains(SCOPE_BLINK_ACCOUNTS_CREATE)
+        );
+
+        let secondary_key = EncodingKey::from_rsa_pem(include_bytes!(
+            "../tests/fixtures/internal_auth_secondary_private.pem"
+        ))
+        .expect("secondary RSA key must parse");
+        let secondary_token = encode(
+            &rs256_header(Some(SECONDARY_KID)),
+            &serde_json::json!({
+                "sub": "blink-core",
+                "iss": SECONDARY_ISSUER,
+                "aud": TEST_AUDIENCE,
+                "exp": 4_102_444_800_u64,
+                "nbf": 1_700_000_000_u64,
+                "scope": SCOPE_BLINK_TRANSFERS_WRITE,
+            }),
+            &secondary_key,
+        )
+        .expect("secondary JWT must sign");
+        let secondary_principal = validate_internal_token(&state, &secondary_token)
+            .expect("secondary issuer token passes");
+        assert_eq!(secondary_principal.subject.as_deref(), Some("blink-core"));
+        assert!(
+            secondary_principal
+                .scopes
+                .contains(SCOPE_BLINK_TRANSFERS_WRITE)
+        );
+
+        // Primary key must not validate a token claiming the secondary issuer.
+        let cross_minted_primary = test_token_with_header_and_claims(
+            &rs256_header(Some(TEST_KID)),
+            &serde_json::json!({
+                "sub": "blink-core",
+                "iss": SECONDARY_ISSUER,
+                "aud": TEST_AUDIENCE,
+                "exp": 4_102_444_800_u64,
+                "nbf": 1_700_000_000_u64,
+                "scope": SCOPE_BLINK_TRANSFERS_WRITE,
+            }),
+        );
+        assert!(matches!(
+            validate_internal_token(&state, &cross_minted_primary),
+            Err(InternalAuthError::InvalidToken(_))
+        ));
+
+        // Secondary key must not validate a token claiming the primary issuer.
+        let cross_minted_secondary = encode(
+            &rs256_header(Some(SECONDARY_KID)),
+            &valid_claims(&Value::String(SCOPE_BLINK_ACCOUNTS_READ.to_string())),
+            &secondary_key,
+        )
+        .expect("cross-minted JWT must sign");
+        assert!(matches!(
+            validate_internal_token(&state, &cross_minted_secondary),
+            Err(InternalAuthError::InvalidToken(_))
         ));
     }
 }
