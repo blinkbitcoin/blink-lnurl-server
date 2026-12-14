@@ -1,3 +1,10 @@
+# [blink-lnurl-server release v0.10.3](https://github.com/blinkbitcoin/blink-lnurl-server/releases/tag/0.10.3)
+
+
+### Bug Fixes
+
+- Sign server zap receipts only for paid invoices (#66)
+
 # [blink-lnurl-server release v0.10.2](https://github.com/blinkbitcoin/blink-lnurl-server/releases/tag/0.10.2)
 
 
