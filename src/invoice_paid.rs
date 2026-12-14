@@ -24,7 +24,10 @@ pub enum HandleInvoicePaidError {
 
 /// Verify that the SHA-256 hash of the preimage matches the expected payment hash.
 /// Both values are hex-encoded strings.
-fn verify_preimage(payment_hash: &str, preimage: &str) -> Result<(), HandleInvoicePaidError> {
+pub(crate) fn verify_preimage(
+    payment_hash: &str,
+    preimage: &str,
+) -> Result<(), HandleInvoicePaidError> {
     let preimage_bytes = hex::decode(preimage).map_err(|e| {
         HandleInvoicePaidError::InvalidPreimage(format!("could not hex-decode preimage: {e}"))
     })?;

@@ -324,7 +324,7 @@ where
     Ok(true)
 }
 
-fn build_zap_receipt_event(
+pub(crate) fn build_zap_receipt_event(
     nostr_keys: &nostr::Keys,
     zap: &Zap,
     bolt11: &str,

@@ -30,7 +30,7 @@ The API uses different authentication mechanisms by route group:
 | `POST` | `/lnurlpay/{pubkey}/recover` | Recover the mode, and the registered LNURL and Lightning Address, for a Spark pubkey. | Spark signature; optional client certificate |
 | `POST` | `/lnurlpay/{pubkey}/mode` | Set the region-determination mode (`enhanced` or `anon`) for a Spark pubkey, creating the account on first contact. | Spark signature; optional client certificate; per-IP rate limit |
 | `GET` | `/lnurlpay/{pubkey}/metadata` | List sender comments, zap requests, zap receipts, preimages, and update times for a Spark pubkey. Served `Cache-Control: no-store, private`. | Spark signature in `X-Breez-*` headers or query parameters; optional client certificate |
-| `POST` | `/lnurlpay/{pubkey}/metadata/{payment_hash}/zap` | Publish and persist a NIP-57 zap receipt for a stored zap request. | Spark signature; optional client certificate |
+| `POST` | `/lnurlpay/{pubkey}/metadata/{payment_hash}/zap` | Publish and persist a NIP-57 zap receipt for a stored zap request. When the server signs the receipt, it needs a preimage for the payment hash (in the receipt or already stored) and uses the stored invoice, not the receipt's `bolt11`. | Spark signature; optional client certificate |
 | `POST` | `/lnurlpay/{pubkey}/invoice-paid` | Legacy single-invoice paid notification with a preimage. | Spark signature; optional client certificate |
 | `POST` | `/lnurlpay/{pubkey}/invoices-paid` | Batch paid-invoice notification with up to 100 invoices. | Spark signature; optional client certificate |
 | `POST` | `/internal/blink/accounts` | Create a Blink-backed account and its identifiers. | Internal JWT with `blink:accounts:create` |
