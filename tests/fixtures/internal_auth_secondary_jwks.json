@@ -1,0 +1,12 @@
+{
+  "keys": [
+    {
+      "kty": "RSA",
+      "n": "4gWBpbM-B44YXvgk6_7AkD2APsQ-ahaA8_-AaLjXDGfqmL9WefBL4qgMCg66QGOTrzxYpPNX2uHGMPfMVP40CQrVCN2sT_zP3SMbRRSQC47ByISxCgazk_GPhpE2W-ZnSeN8IYVWM7P2xPqXpX3qAETVgR38B1mXPl9-STbHgLsEi8OePpwGyX00JdjBS1pyxp8OlrdaKdrHHc-tQkcQZXPcz392vbBKb9kbXSMucARMWLFmUcM7O-vtUCtVHIUSML1tPnCEISHHXptVNQfiAMO3Y98Vl3XQMOsvUwOEQuckhqnCyNW1ikdgiIItpmf13jSMLU-MWtFWjWgZ0x85yQ",
+      "e": "AQAB",
+      "use": "sig",
+      "kid": "blink-internal-secondary-test-key",
+      "alg": "RS256"
+    }
+  ]
+}
