@@ -1,13 +1,14 @@
 use axum::{Extension, Json, extract::Path, http::StatusCode};
-use nostr::{Alphabet, Event, EventBuilder, JsonUtil, Kind, TagStandard, key::Keys};
+use nostr::{Alphabet, Event, JsonUtil, Kind, TagStandard, key::Keys};
 use serde_json::{Value, json};
 use tracing::{debug, error, trace, warn};
 
 use crate::{
-    invoice_paid::{HandleInvoicePaidError, handle_invoice_paid},
+    invoice_paid::{HandleInvoicePaidError, handle_invoice_paid, verify_preimage},
     models::{PublishZapReceiptRequest, PublishZapReceiptResponse},
     state::State,
     time::now_millis,
+    zap::build_zap_receipt_event,
 };
 
 use super::{LnurlServer, account, lnurl_pay::lnurl_error, signed::SignedRoute};
@@ -179,49 +180,50 @@ where
                 ));
             }
             (false, Some(signing_keys)) => {
-                // Recreate zap receipt signed by server nostr key
-                let preimage = zap_receipt.tags.iter().find_map(|t| {
-                    if let Some(TagStandard::Preimage(p)) = t.as_standardized() {
-                        Some(p.clone())
-                    } else {
-                        None
-                    }
-                });
-
-                let invoice = zap_receipt
-                    .tags
-                    .iter()
-                    .find_map(|t| {
-                        if let Some(TagStandard::Bolt11(b)) = t.as_standardized() {
-                            Some(b)
-                        } else {
-                            None
-                        }
-                    })
-                    .ok_or_else(|| {
-                        warn!("zap receipt missing bolt11 tag");
+                // The server signs only a paid invoice, built from stored data.
+                let invoice = state
+                    .db
+                    .get_invoice_by_payment_hash(&payment_hash)
+                    .await
+                    .map_err(|e| {
+                        error!("failed to query invoice: {}", e);
                         (
-                            StatusCode::BAD_REQUEST,
-                            Json(json!({"error": "zap receipt missing bolt11 tag"})),
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({"error": "internal server error"})),
+                        )
+                    })?
+                    .ok_or_else(|| {
+                        trace!("invoice not found for payment hash: {}", payment_hash);
+                        (
+                            StatusCode::NOT_FOUND,
+                            Json(json!({"error": "invoice not found"})),
                         )
                     })?;
 
-                let zap_request_event = Event::from_json(&zap.zap_request).map_err(|e| {
-                    error!("failed to parse zap request: {}", e);
+                let preimage = preimage_from_receipt.or(invoice.preimage).ok_or_else(|| {
+                    trace!("no preimage for payment hash: {}", payment_hash);
                     (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({"error": "internal server error"})),
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error": "zap receipt missing preimage"})),
                     )
                 })?;
-                let builder = EventBuilder::zap_receipt(invoice, preimage, &zap_request_event);
-
-                builder.sign_with_keys(signing_keys).map_err(|e| {
-                    error!("failed to sign zap receipt: {}", e);
+                verify_preimage(&payment_hash, &preimage).map_err(|_| {
+                    trace!("invalid preimage for payment hash: {}", payment_hash);
                     (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({"error": "internal server error"})),
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error": "invalid preimage"})),
                     )
-                })?
+                })?;
+
+                build_zap_receipt_event(signing_keys, &zap, &invoice.invoice, &preimage).map_err(
+                    |e| {
+                        error!("failed to sign zap receipt: {}", e);
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({"error": "internal server error"})),
+                        )
+                    },
+                )?
             }
         };
 
@@ -397,5 +399,214 @@ mod tests {
         assert!(should_store_receipt(true, true));
         assert!(!should_store_receipt(true, false));
         assert!(should_store_receipt(false, false));
+    }
+}
+
+#[cfg(test)]
+mod route_tests {
+    use crate::routes::LnurlServer;
+    use crate::routes::test_support::*;
+    use crate::time::now_u64;
+    use bitcoin::secp256k1::{Message, Secp256k1, SecretKey};
+    use nostr::{EventBuilder, JsonUtil, Keys, Kind, TagStandard};
+
+    const STORED_BOLT11: &str = "lnbc1stored";
+
+    struct Fixture {
+        repo: MockRepository,
+        secret: SecretKey,
+        pubkey: String,
+        payment_hash: String,
+        server_keys: Keys,
+    }
+
+    fn fixture(is_user_nostr_key: bool) -> Fixture {
+        let secp = Secp256k1::new();
+        let secret = SecretKey::from_slice(&[11; 32]).unwrap();
+        let pubkey = PublicKey::from_secret_key(&secp, &secret).to_string();
+        let repo = setup_repo_with_invoice(TEST_PREIMAGE_HEX, &pubkey);
+        let payment_hash = compute_payment_hash(TEST_PREIMAGE_HEX);
+        repo.invoices
+            .lock()
+            .unwrap()
+            .get_mut(&payment_hash)
+            .unwrap()
+            .invoice = STORED_BOLT11.to_string();
+        // No relays tag, so nothing is dialled.
+        let zap_request = EventBuilder::new(Kind::ZapRequest, "")
+            .tags([
+                nostr::Tag::parse(["p", &Keys::generate().public_key.to_string()]).unwrap(),
+                nostr::Tag::parse(["amount", "1000"]).unwrap(),
+            ])
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        repo.zaps.lock().unwrap().insert(
+            payment_hash.clone(),
+            Zap {
+                account_id: None,
+                payment_hash: payment_hash.clone(),
+                zap_request: zap_request.as_json(),
+                zap_event: None,
+                user_pubkey: pubkey.clone(),
+                invoice_expiry: i64::MAX,
+                updated_at: 0,
+                is_user_nostr_key,
+            },
+        );
+        Fixture {
+            repo,
+            secret,
+            pubkey,
+            payment_hash,
+            server_keys: Keys::generate(),
+        }
+    }
+
+    fn caller_receipt(bolt11: &str, preimage: Option<&str>) -> String {
+        let mut tags = vec![nostr::Tag::parse(["bolt11", bolt11]).unwrap()];
+        if let Some(preimage) = preimage {
+            tags.push(nostr::Tag::parse(["preimage", preimage]).unwrap());
+        }
+        EventBuilder::new(Kind::ZapReceipt, "")
+            .tags(tags)
+            .sign_with_keys(&Keys::generate())
+            .unwrap()
+            .as_json()
+    }
+
+    async fn publish(
+        f: &Fixture,
+        zap_receipt: String,
+    ) -> Result<crate::models::PublishZapReceiptResponse, StatusCode> {
+        let timestamp = now_u64();
+        let digest = sha256::Hash::hash(format!("{zap_receipt}-{timestamp}").as_bytes());
+        let signature = Secp256k1::new()
+            .sign_ecdsa(&Message::from_digest(digest.to_byte_array()), &f.secret)
+            .serialize_der();
+        let mut state = internal_route_test_state(f.repo.clone(), None).await;
+        state.nostr_keys = Some(f.server_keys.clone());
+        LnurlServer::<MockRepository>::publish_zap_receipt(
+            Path((f.pubkey.clone(), f.payment_hash.clone())),
+            Extension(state),
+            Json(crate::models::PublishZapReceiptRequest {
+                signature: hex::encode(signature),
+                timestamp,
+                zap_receipt,
+            }),
+        )
+        .await
+        .map(|Json(response)| response)
+        .map_err(|(status, _)| status)
+    }
+
+    fn tag_value(receipt: &nostr::Event, name: &str) -> Option<String> {
+        receipt.tags.iter().find_map(|t| match t.as_standardized() {
+            Some(TagStandard::Bolt11(b)) if name == "bolt11" => Some(b.clone()),
+            Some(TagStandard::Preimage(p)) if name == "preimage" => Some(p.clone()),
+            _ => None,
+        })
+    }
+
+    #[tokio::test]
+    async fn server_signed_receipt_without_preimage_is_refused() {
+        let f = fixture(false);
+
+        let status = publish(&f, caller_receipt("lnbc1forged", None))
+            .await
+            .unwrap_err();
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let zaps = f.repo.zaps.lock().unwrap();
+        assert!(zaps[&f.payment_hash].zap_event.is_none());
+    }
+
+    #[tokio::test]
+    async fn server_signed_receipt_uses_stored_bolt11_not_callers() {
+        let f = fixture(false);
+
+        let response = publish(&f, caller_receipt("lnbc1forged", Some(TEST_PREIMAGE_HEX)))
+            .await
+            .unwrap();
+
+        let receipt = nostr::Event::from_json(&response.zap_receipt).unwrap();
+        assert_eq!(receipt.pubkey, f.server_keys.public_key());
+        assert_eq!(
+            tag_value(&receipt, "bolt11").as_deref(),
+            Some(STORED_BOLT11)
+        );
+        assert_eq!(
+            tag_value(&receipt, "preimage").as_deref(),
+            Some(TEST_PREIMAGE_HEX)
+        );
+    }
+
+    #[tokio::test]
+    async fn server_signed_receipt_uses_stored_preimage_when_caller_sends_none() {
+        let f = fixture(false);
+        f.repo
+            .invoices
+            .lock()
+            .unwrap()
+            .get_mut(&f.payment_hash)
+            .unwrap()
+            .preimage = Some(TEST_PREIMAGE_HEX.to_string());
+
+        let response = publish(&f, caller_receipt("lnbc1forged", None))
+            .await
+            .unwrap();
+
+        let receipt = nostr::Event::from_json(&response.zap_receipt).unwrap();
+        assert_eq!(receipt.pubkey, f.server_keys.public_key());
+        assert_eq!(
+            tag_value(&receipt, "bolt11").as_deref(),
+            Some(STORED_BOLT11)
+        );
+        assert_eq!(
+            tag_value(&receipt, "preimage").as_deref(),
+            Some(TEST_PREIMAGE_HEX)
+        );
+    }
+
+    #[tokio::test]
+    async fn server_signed_receipt_with_wrong_preimage_is_refused() {
+        let f = fixture(false);
+        f.repo
+            .invoices
+            .lock()
+            .unwrap()
+            .get_mut(&f.payment_hash)
+            .unwrap()
+            .preimage = Some(TEST_PREIMAGE_HEX.to_string());
+
+        let status = publish(&f, caller_receipt("lnbc1forged", Some(&"00".repeat(32))))
+            .await
+            .unwrap_err();
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let zaps = f.repo.zaps.lock().unwrap();
+        assert!(zaps[&f.payment_hash].zap_event.is_none());
+    }
+
+    #[tokio::test]
+    async fn server_signed_receipt_without_stored_invoice_is_not_found() {
+        let f = fixture(false);
+        f.repo.invoices.lock().unwrap().clear();
+
+        let status = publish(&f, caller_receipt("lnbc1forged", Some(TEST_PREIMAGE_HEX)))
+            .await
+            .unwrap_err();
+
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn user_signed_receipt_is_published_as_sent() {
+        let f = fixture(true);
+        let sent = caller_receipt("lnbc1usersigned", None);
+
+        let response = publish(&f, sent.clone()).await.unwrap();
+
+        let receipt = nostr::Event::from_json(&response.zap_receipt).unwrap();
+        assert_eq!(receipt, nostr::Event::from_json(&sent).unwrap());
     }
 }

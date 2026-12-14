@@ -58,6 +58,7 @@ pub(super) use tower::util::ServiceExt;
 pub(crate) struct MockRepository {
     pub(super) invoices: std::sync::Arc<Mutex<HashMap<String, Invoice>>>,
     pub(super) pending_zap_receipts: std::sync::Arc<Mutex<HashMap<String, PendingZapReceipt>>>,
+    pub(super) zaps: std::sync::Arc<Mutex<HashMap<String, Zap>>>,
     pub(super) webhook_deliveries: std::sync::Arc<Mutex<Vec<NewWebhookDelivery>>>,
     pub(super) created_blink_accounts: std::sync::Arc<Mutex<Vec<NewBlinkAccount>>>,
     pub(super) create_blink_account_error:
@@ -402,11 +403,18 @@ impl LnurlRepository for MockRepository {
             .push(transfer.clone());
         Ok(())
     }
-    async fn upsert_zap(&self, _: &Zap) -> Result<(), LnurlRepositoryError> {
+    async fn upsert_zap(&self, zap: &Zap) -> Result<(), LnurlRepositoryError> {
+        self.zaps
+            .lock()
+            .unwrap()
+            .insert(zap.payment_hash.clone(), zap.clone());
         Ok(())
     }
-    async fn get_zap_by_payment_hash(&self, _: &str) -> Result<Option<Zap>, LnurlRepositoryError> {
-        Ok(None)
+    async fn get_zap_by_payment_hash(
+        &self,
+        payment_hash: &str,
+    ) -> Result<Option<Zap>, LnurlRepositoryError> {
+        Ok(self.zaps.lock().unwrap().get(payment_hash).cloned())
     }
     async fn insert_lnurl_sender_comment(
         &self,
